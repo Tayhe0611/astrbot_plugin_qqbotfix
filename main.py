@@ -50,7 +50,7 @@ except ImportError:  # Tests may load main.py as a top-level module.
     )
 
 PLUGIN_NAME = "astrbot_plugin_qqbotfix"
-PLUGIN_VERSION = "0.4.2"
+PLUGIN_VERSION = "0.4.5"
 
 
 def register_interaction_handler(
@@ -159,7 +159,7 @@ def is_interaction_bridge_active(context: Context, platform_id: str) -> bool:
     adapter = _get_platform(context, str(platform_id))
     client = getattr(adapter, "client", None) if adapter is not None else None
     callback = getattr(client, "on_interaction_create", None) if client else None
-    return callback_chain_has_bridge(callback, str(platform_id))
+    return callback_chain_has_bridge(callback, str(platform_id), client=client)
 
 
 def is_channel_dm_push_active(context: Context, platform_id: str) -> bool:

@@ -64,11 +64,26 @@ interaction is dispatched only if both the bridge's managed-ID list and a
 consumer route include the adapter's `meta().id`. This lets one QQ instance stay
 owned by an unmigrated plugin while another instance is migrated.
 
-Do not enable an ID in `managed_platform_ids` while a legacy consumer still
-patches that same client's callback or intents. The bridge rejects a callback
-that another plugin installed into the client's instance dictionary, but a
-legacy plugin loaded later can still replace the callback. Migrate that
-consumer first, then assign the ID.
+Since v0.4.5 the bridge retains existing callable callbacks, including plain
+functions and closures installed by music. Registered routes are handled first;
+only unclaimed interactions are forwarded once to the previous callback. Claimed
+events are never forwarded, avoiding duplicate handling or ACKs. Plugins loaded
+later can coexist when they retain the previous callback and forward events they
+do not handle. Repeated initialization does not stack the same bridge. On unload,
+retained bridge wrappers stop routing and only forward to their original callback.
+
+A later plugin that overwrites the callback without forwarding still needs to
+migrate. Finding a captured bridge cannot prove that the plugin actually calls it.
+Each plugin must claim only its own buttons. This compatibility applies to the
+interaction callback; other patches retain their own ownership rules.
+
+After upgrading, restart the AstrBot process so callbacks and WS interaction
+intents are installed again, then request a new menu. Existing action_type=2
+messages are not converted into callback buttons.
+
+Without AstrBot installed, run `python tests/run_offline.py`. This supplies only
+the missing AstrBot logger import; platform and SDK behavior use test fakes.
+These regressions do not replace validation with the real QQ client.
 
 ## Consumer API
 

@@ -146,19 +146,153 @@ class InteractionBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bridge.is_active("qq-1"))
         self.assertFalse(bridge.is_active("qq-2"))
 
-    async def test_foreign_instance_callback_is_not_wrapped(self) -> None:
+    async def test_foreign_instance_callback_is_chained_and_restored(self) -> None:
         client = FakeClient()
+        delivered = []
 
-        async def foreign(_interaction):
-            pass
+        async def foreign(interaction):
+            delivered.append(interaction.id)
 
         client.on_interaction_create = foreign
         bridge = self.make_bridge(InteractionRegistry())
-        self.assertFalse(
+        self.assertTrue(
             bridge.patch_adapter(FakeAdapter("qq_official", client), {"qq-1"})
         )
+        self.assertIsNot(client.on_interaction_create, foreign)
+        self.assertTrue(client.intents & INTERACTION_INTENT_FALLBACK)
+        await client.ws_dispatch(
+            "interaction_create", fake_interaction(button_data="music:select:1")
+        )
+        self.assertEqual(delivered, ["iid-1"])
+        self.assertEqual(client.api.acks, [])
+        bridge.unpatch_all()
         self.assertIs(client.on_interaction_create, foreign)
+
+    async def test_sync_and_awaitable_foreign_callbacks_are_supported(self) -> None:
+        for returns_awaitable in (False, True):
+            with self.subTest(returns_awaitable=returns_awaitable):
+                delivered = []
+
+                async def finish(interaction):
+                    delivered.append(interaction.id)
+
+                def foreign(interaction):
+                    if returns_awaitable:
+                        return finish(interaction)
+                    delivered.append(interaction.id)
+
+                client = FakeClient()
+                client.on_interaction_create = foreign
+                bridge = self.make_bridge(InteractionRegistry())
+                self.assertTrue(bridge.patch_adapter(
+                    FakeAdapter("qq_official_webhook", client), {"qq-1"}
+                ))
+                await client.ws_dispatch(
+                    "interaction_create", fake_interaction(button_data="other")
+                )
+                self.assertEqual(delivered, ["iid-1"])
+                self.assertEqual(client.api.acks, [])
+                bridge.unpatch_all()
+                self.assertIs(client.on_interaction_create, foreign)
+
+    async def test_foreign_callback_exception_does_not_escape_dispatch(self) -> None:
+        calls = []
+
+        async def foreign(interaction):
+            calls.append(interaction.id)
+            raise RuntimeError("foreign callback failed")
+
+        client = FakeClient()
+        client.on_interaction_create = foreign
+        bridge = self.make_bridge(InteractionRegistry())
+        self.assertTrue(bridge.patch_adapter(
+            FakeAdapter("qq_official_webhook", client), {"qq-1"}
+        ))
+        await client.ws_dispatch(
+            "interaction_create", fake_interaction(button_data="other")
+        )
+        self.assertEqual(calls, ["iid-1"])
+        self.assertEqual(client.api.attempts, 0)
+
+    async def test_invalid_noncallable_slot_is_preserved(self) -> None:
+        client = FakeClient()
+        client.on_interaction_create = 42
+        bridge = self.make_bridge(InteractionRegistry())
+        self.assertFalse(bridge.patch_adapter(
+            FakeAdapter("qq_official", client), {"qq-1"}
+        ))
+        self.assertEqual(client.on_interaction_create, 42)
         self.assertEqual(client.intents, 0)
+
+    async def test_stale_bridge_replacement_preserves_foreign_fallback(self) -> None:
+        for instance_callback in (False, True):
+            with self.subTest(instance_callback=instance_callback):
+                delivered = []
+                obsolete = []
+
+                class CoreClient(FakeClient):
+                    async def on_interaction_create(self, interaction):
+                        delivered.append(interaction.id)
+
+                async def foreign(interaction):
+                    delivered.append(interaction.id)
+
+                client = CoreClient()
+                if instance_callback:
+                    client.on_interaction_create = foreign
+                adapter = FakeAdapter("qq_official_webhook", client)
+                registry = InteractionRegistry()
+                registry.register(
+                    platform_ids={"qq-1"}, button_data="route:test",
+                    handler=lambda ctx: obsolete.append(ctx.interaction.id),
+                )
+                old_bridge = self.make_bridge(registry)
+                self.assertTrue(old_bridge.patch_adapter(adapter, {"qq-1"}))
+                old_wrapper = client.on_interaction_create
+                new_bridge = self.make_bridge(InteractionRegistry())
+                self.assertTrue(new_bridge.patch_adapter(adapter, {"qq-1"}))
+                self.assertFalse(old_bridge.is_active("qq-1"))
+                self.assertFalse(old_bridge.patch_adapter(adapter, {"qq-1"}))
+                self.assertTrue(new_bridge.is_active("qq-1"))
+                await client.ws_dispatch("interaction_create", fake_interaction())
+                await old_wrapper(fake_interaction(interaction_id="retained"))
+                self.assertEqual(delivered, ["iid-1", "retained"])
+                self.assertEqual(obsolete, [])
+                self.assertEqual(client.api.attempts, 0)
+                old_bridge.unpatch_all()
+                self.assertTrue(new_bridge.is_active("qq-1"))
+                new_bridge.unpatch_all()
+                if instance_callback:
+                    self.assertIs(client.on_interaction_create, foreign)
+                else:
+                    self.assertNotIn("on_interaction_create", vars(client))
+
+    async def test_stale_bridge_replacement_failure_keeps_old_bridge_active(self) -> None:
+        class LockableClient(FakeClient):
+            def __setattr__(self, name, value):
+                if name == "on_interaction_create" and getattr(self, "locked", False):
+                    raise RuntimeError("read-only callback")
+                super().__setattr__(name, value)
+
+        registry = InteractionRegistry()
+        handled = []
+        registry.register(
+            platform_ids={"qq-1"}, button_data="route:test",
+            handler=lambda ctx: handled.append(ctx.interaction.id),
+        )
+        client = LockableClient()
+        adapter = FakeAdapter("qq_official_webhook", client)
+        old_bridge = self.make_bridge(registry)
+        self.assertTrue(old_bridge.patch_adapter(adapter, {"qq-1"}))
+        old_wrapper = client.on_interaction_create
+        client.locked = True
+        new_bridge = self.make_bridge(InteractionRegistry())
+        self.assertFalse(new_bridge.patch_adapter(adapter, {"qq-1"}))
+        self.assertIs(client.on_interaction_create, old_wrapper)
+        self.assertTrue(old_bridge.is_active("qq-1"))
+        await client.ws_dispatch("interaction_create", fake_interaction())
+        self.assertEqual(handled, ["iid-1"])
+        self.assertEqual(client.api.acks, [("iid-1", 0)])
 
     async def test_class_level_callback_is_wrapped_as_baseline(self) -> None:
         delivered = []

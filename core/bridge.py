@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 from .models import InteractionAcknowledger, InteractionContext, _get
 from .registry import InteractionRegistry, InteractionRoute
@@ -15,13 +15,8 @@ INTERACTION_INTENT_FALLBACK = 1 << 26
 _MISSING = object()
 
 
-def callback_chain_has_bridge(callback: Any, platform_id: str) -> bool:
-    """Find this platform's marked bridge in a callback's captured callables.
-
-    Wrappers may retain the original callback in positional/keyword defaults
-    or closure cells without copying its markers. Inspect those references
-    without invoking callbacks; a captured bridge is not proof of forwarding.
-    """
+def _captured_callbacks(callback: Any) -> Iterator[Any]:
+    """Walk captured callables without executing them, including cyclic chains."""
     pending = [callback]
     visited: set[int] = set()
     while pending:
@@ -29,12 +24,7 @@ def callback_chain_has_bridge(callback: Any, platform_id: str) -> bool:
         if not callable(current) or id(current) in visited:
             continue
         visited.add(id(current))
-
-        if (
-            getattr(current, "__qqbotfix_bridge__", False) is True
-            and getattr(current, "__qqbotfix_platform_id__", None) == platform_id
-        ):
-            return True
+        yield current
 
         pending.extend(getattr(current, "__defaults__", None) or ())
         pending.extend((getattr(current, "__kwdefaults__", None) or {}).values())
@@ -44,6 +34,34 @@ def callback_chain_has_bridge(callback: Any, platform_id: str) -> bool:
             except ValueError:
                 # A deleted nonlocal variable leaves an empty closure cell.
                 continue
+
+
+def callback_chain_has_bridge(
+    callback: Any, platform_id: str, *, wrapper: Any = None, client: Any = None
+) -> bool:
+    """Find this platform's active bridge in captured callables.
+
+    Inspect defaults and closure cells without invoking callbacks; a captured
+    bridge is not proof of forwarding. Ignore copied markers and inactive
+    records, and optionally require the exact wrapper and client.
+    """
+    for current in _captured_callbacks(callback):
+        patch = getattr(current, "__qqbotfix_patch__", None)
+        if (
+            getattr(current, "__qqbotfix_bridge__", False) is True
+            and getattr(current, "__qqbotfix_platform_id__", None) == platform_id
+            and (wrapper is None or current is wrapper)
+            and (
+                patch is None
+                or (
+                    patch.wrapper is current
+                    and patch.active
+                    and patch.platform_id == platform_id
+                    and (client is None or patch.client is client)
+                )
+            )
+        ):
+            return True
     return False
 
 
@@ -55,13 +73,15 @@ class PatchRecord:
     had_instance_callback: bool
     original_instance_callback: Any
     wrapper: Any
+    chain_target: Any
+    active: bool = True
 
 
 class InteractionBridge:
     """The BotPy callback/intent owner for explicitly managed instances.
 
-    Registered routes take precedence over any baseline callback supplied by
-    AstrBot or BotPy; interactions no route claims are chained back to it.
+    Registered routes take precedence over a previously installed callback;
+    interactions no route claims are chained back to that callback.
     """
 
     def __init__(
@@ -102,7 +122,12 @@ class InteractionBridge:
                     f"platform instance {existing.platform_id}; refusing cross-instance reuse"
                 )
                 return False
-            return getattr(client, CALLBACK_NAME, None) is existing.wrapper
+            return existing.active and callback_chain_has_bridge(
+                getattr(client, CALLBACK_NAME, None),
+                platform_id,
+                wrapper=existing.wrapper,
+                client=client,
+            )
 
         try:
             instance_dict = vars(client)
@@ -110,58 +135,87 @@ class InteractionBridge:
             self.logger.warning(f"[{platform_id}] BotPy client has no instance dictionary")
             return False
 
-        # Fail closed only when a *third-party* callback owns the instance slot.
-        # A callback that resolves through the client's class (or any bound
-        # method) is infrastructure supplied by AstrBot or BotPy, not a sibling
-        # plugin: those are treated as a baseline this bridge may wrap and
-        # chain to. Plugins can only install plain functions or closures, so a
-        # non-method function in the instance dictionary is the only shape that
-        # has to be preserved untouched.
+        # Snapshot the effective callback once. Plain functions/closures are
+        # legitimate plugin callbacks too: retain them as the fallback instead
+        # of making installation depend on on_platform_loaded hook order.
         instance_callback = instance_dict.get(CALLBACK_NAME, _MISSING)
-        stale_bridge = instance_callback is not _MISSING and bool(
-            getattr(instance_callback, "__qqbotfix_bridge__", False)
+        chain_target = getattr(client, CALLBACK_NAME, None)
+        # A wrapper must not hide another platform/client's bridge from the
+        # ownership check. Accept only chains belonging to this exact instance.
+        for callback in _captured_callbacks(chain_target):
+            patch = getattr(callback, "__qqbotfix_patch__", None)
+            if patch is not None:
+                if patch.wrapper is not callback:
+                    continue
+                foreign_owner = patch.client is not client or patch.platform_id != platform_id
+            else:
+                foreign_owner = (
+                    getattr(callback, "__qqbotfix_bridge__", False) is True
+                    and getattr(callback, "__qqbotfix_platform_id__", None) != platform_id
+                )
+            if foreign_owner:
+                self.logger.error(
+                    f"[{platform_id}] callback chain contains another platform/client's "
+                    "bridge; refusing cross-instance reuse"
+                )
+                return False
+        had_instance_callback = instance_callback is not _MISSING
+        original_instance_callback = instance_callback
+        previous_patch = getattr(instance_callback, "__qqbotfix_patch__", None)
+        stale_bridge = (
+            getattr(instance_callback, "__qqbotfix_bridge__", False) is True
+            and (previous_patch is None or previous_patch.wrapper is instance_callback)
         )
-        if instance_callback is _MISSING or inspect.ismethod(instance_callback):
-            chain_target = getattr(client, CALLBACK_NAME, None)
-        elif stale_bridge:
-            # A previous mount survived a hot reload without unpatching. Its
-            # closure pins a registry entry that may already be gone, so it is
-            # replaced rather than chained to.
+        if stale_bridge:
+            if getattr(instance_callback, "__qqbotfix_platform_id__", None) != platform_id:
+                self.logger.error(
+                    f"[{platform_id}] callback belongs to another platform's bridge; "
+                    "refusing cross-instance reuse"
+                )
+                return False
+            # Bypass a stale registry while retaining its original callback and
+            # restoration target. Copied markers on an outer wrapper do not
+            # make that third-party wrapper ours to discard.
+            if previous_patch is not None:
+                if previous_patch.client is not client:
+                    self.logger.error(
+                        f"[{platform_id}] callback belongs to another BotPy client; "
+                        "refusing cross-instance reuse"
+                    )
+                    return False
+                chain_target = previous_patch.chain_target
+                had_instance_callback = previous_patch.had_instance_callback
+                original_instance_callback = previous_patch.original_instance_callback
+            else:
+                chain_target = None
+                had_instance_callback = False
+                original_instance_callback = _MISSING
             self.logger.warning(
                 f"[{platform_id}] replacing a stale qqbotfix interaction bridge "
                 "left in the instance dictionary"
             )
-            chain_target = None
-        else:
-            self.logger.error(
-                f"[{platform_id}] on_interaction_create already has an owner "
-                f"(another plugin); not stacking another callback patch"
+        if chain_target is not None and not callable(chain_target):
+            self.logger.warning(
+                f"[{platform_id}] on_interaction_create is not callable; bridge skipped"
             )
             return False
 
         if name == "qq_official" and not self._enable_ws_intent(client, platform_id):
             return False
 
-        # A replaced stale bridge must not be restored on teardown: dropping the
-        # instance attribute lets the client class resolve its own callback.
-        had_instance_callback = (
-            instance_callback is not _MISSING and not stale_bridge
-        )
-        original_instance_callback = (
-            instance_callback if had_instance_callback else _MISSING
-        )
-
         async def wrapper(interaction: Any) -> None:
-            try:
-                claimed = await self._dispatch(
-                    adapter, client, platform_id, interaction
-                )
-            except Exception:
-                # A malformed payload must not unwind into botpy's dispatcher.
-                self.logger.exception(
-                    f"[{platform_id}] unexpected failure in QQ interaction bridge"
-                )
-                return
+            claimed = False
+            if record.active:
+                try:
+                    claimed = await self._dispatch(
+                        adapter, client, platform_id, interaction
+                    )
+                except Exception:
+                    # A malformed payload must not unwind into botpy's dispatcher.
+                    self.logger.exception(
+                        f"[{platform_id}] unexpected failure in QQ interaction bridge"
+                    )
+                    return
             if claimed or not callable(chain_target):
                 return
             # Unclaimed interactions belong to the baseline owner. Claiming and
@@ -177,11 +231,23 @@ class InteractionBridge:
                     f"[{platform_id}] chained interaction callback failed"
                 )
 
+        record = PatchRecord(
+            client=client,
+            adapter=adapter,
+            platform_id=platform_id,
+            had_instance_callback=had_instance_callback,
+            original_instance_callback=original_instance_callback,
+            wrapper=wrapper,
+            chain_target=chain_target,
+        )
         setattr(wrapper, "__qqbotfix_bridge__", True)
         setattr(wrapper, "__qqbotfix_platform_id__", platform_id)
+        # Shared state survives functools.wraps copying the marker attributes.
+        setattr(wrapper, "__qqbotfix_patch__", record)
         try:
             setattr(client, CALLBACK_NAME, wrapper)
         except Exception as exc:
+            record.active = False
             self.logger.warning(
                 f"[{platform_id}] unable to install interaction callback: {exc}"
             )
@@ -189,14 +255,9 @@ class InteractionBridge:
             # lifetime and may already be relied on by another migrated consumer.
             return False
 
-        self._patches[id(client)] = PatchRecord(
-            client=client,
-            adapter=adapter,
-            platform_id=platform_id,
-            had_instance_callback=had_instance_callback,
-            original_instance_callback=original_instance_callback,
-            wrapper=wrapper,
-        )
+        if stale_bridge and previous_patch is not None:
+            previous_patch.active = False
+        self._patches[id(client)] = record
         if callable(chain_target):
             fallback = (
                 f"unmatched interactions chain to "
@@ -223,15 +284,24 @@ class InteractionBridge:
 
     def is_active(self, platform_id: str) -> bool:
         return any(
-            record.platform_id == platform_id
+            record.active
+            and record.platform_id == platform_id
             and callback_chain_has_bridge(
-                getattr(record.client, CALLBACK_NAME, None), platform_id
+                getattr(record.client, CALLBACK_NAME, None),
+                platform_id,
+                wrapper=record.wrapper,
+                client=record.client,
             )
             for record in self._patches.values()
         )
 
     def unpatch_all(self) -> None:
-        for record in list(self._patches.values()):
+        records = list(self._patches.values())
+        for record in records:
+            # A later plugin may still hold this wrapper. Disable route dispatch
+            # before restoration so retained wrappers become pure passthrough.
+            record.active = False
+        for record in records:
             client = record.client
             try:
                 current = getattr(client, CALLBACK_NAME, None)

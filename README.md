@@ -53,7 +53,7 @@
 | `channel_dm_push_enabled` | `false` | 为受管 `qq_official` WS 实例启用频道私聊文本发送。 |
 | `debug_log_payload` | `false` | 输出完整按钮回调 payload；其中可能含用户、群、频道标识及按钮数据。 |
 
-**迁移提示：** 不要让旧消费者和本桥接器同时 patch 同一 QQ client 的回调或 intent。消费者迁移示例见 [CS Match 迁移说明](CS_MIGRATION.md)。
+**回调兼容（v0.4.5）：** 桥接器保存已有回调，注册路由未匹配时才链式转发，兼容 music 的普通闭包。后加载的插件也须保留原回调并转发未处理事件；直接覆盖且不转发的插件仍需迁移。升级后请完整重启 AstrBot，并重新发送菜单。消费者迁移示例见 [CS Match 迁移说明](CS_MIGRATION.md)。
 
 ## 详细文档
 
